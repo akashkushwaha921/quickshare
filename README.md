@@ -12,6 +12,9 @@ and a full JSON API.
 ![Tests](https://img.shields.io/badge/tests-41%20passed-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 
+🔗 **Live demo: [quickshare-esz7.zai-ai.site](https://quickshare-esz7.zai-ai.site)** — full app, no setup.
+Demo data (shares & uploads) is temporary and resets when the server restarts.
+
 ---
 
 ## ✨ Screenshots

@@ -6,3 +6,6 @@ venv/
 uploads/
 .env
 .pytest_cache/
+.zcode-site/
+.zcode-site.json
+data/

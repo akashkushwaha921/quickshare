@@ -250,6 +250,18 @@ Built by **Akash Kushwaha** ([@akashkushwaha921](https://github.com/akashkushwah
 
 Contributions are welcome — open an issue or a pull request.
 
+## 🗺️ Roadmap
+
+Progress is tracked on the GitHub project board — every mechanism is a real issue:
+
+**[⚡ QuickShare — Roadmap & Mechanisms](https://github.com/users/akashkushwaha921/projects/2)**
+
+- ✅ **Done** — all 13 shipped mechanisms (short codes, text/file/location shares, QR, groups,
+  expiry, nearby, auto-location, attachments, tests) plus the merged PRs that built them.
+- 📋 **Todo** — upcoming work: authentication, rate limiting, password-protected shares,
+  Docker deployment, share analytics, drag-and-drop uploads, nearby moderation.
+
+
 ## 📄 License
 
 [MIT](LICENSE)

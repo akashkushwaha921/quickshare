@@ -6,6 +6,9 @@ A single-file Flask application that demonstrates every sharing mechanism:
 * File shares      — upload a file (up to 16 MB), get a download link
 * Location shares  — share coordinates (optionally with a file attachment)
                      and view them on an embedded map
+* Auto-location    — coordinates fill automatically when permission is granted,
+                     with an IP-based approximation when the browser blocks GPS
+                     (e.g. insecure http:// LAN origins, denied permission)
 * Nearby people    — public location shares are discoverable by distance (/nearby)
 * QR codes         — every link gets a scannable QR code (/qr/<code>.png)
 * Groups           — bundle shares under a group code (/g/<code>)
@@ -23,11 +26,15 @@ Run:
 from __future__ import annotations
 
 import io
+import ipaddress
+import json
 import os
 import secrets
 import socket
 import sqlite3
 import string
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from math import atan2, cos, radians, sin, sqrt
 
@@ -75,6 +82,16 @@ DEFAULT_VISIBILITY = "private"
 # Nearby discovery: search radius bounds, in kilometres.
 NEARBY_DEFAULT_RADIUS_KM = 5.0
 NEARBY_MAX_RADIUS_KM = 50.0
+
+# Automatic IP-based location fallback (GET /api/whereami) for clients whose
+# browser blocks GPS — insecure http:// origins (a plain LAN IP is exactly
+# that), denied permission, or no fix. Queries public no-key geolocation
+# APIs (ipapi.co, geojs.io). Set QUICKSHARE_GEOLOOKUP=off to disable.
+GEO_ENABLED = os.environ.get("QUICKSHARE_GEOLOOKUP", "on").strip().lower() not in (
+    "0", "off", "false", "no",
+)
+_IP_GEO_CACHE: dict[str, tuple[float, dict]] = {}  # ip -> (expires_monotonic, data)
+_IP_GEO_TTL = 1800.0  # seconds — cache provider lookups for half an hour
 
 KIND_TITLES = {"text": "Text share", "file": "File share", "location": "Location share"}
 
@@ -199,6 +216,77 @@ def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     d_phi, d_lam = radians(lat2 - lat1), radians(lng2 - lng1)
     a = sin(d_phi / 2) ** 2 + cos(phi1) * cos(phi2) * sin(d_lam / 2) ** 2
     return 6371.0 * 2 * atan2(sqrt(a), sqrt(1 - a))
+
+
+# ---------------------------------------------------------------------------
+# IP geolocation — the automatic fallback when browser GPS is unavailable
+# ---------------------------------------------------------------------------
+_IP_GEO_PROVIDERS = (
+    # (url template with {ip}, url for "this server's own IP", provider name)
+    ("https://ipapi.co/{ip}/json/", "https://ipapi.co/json/", "ipapi.co"),
+    ("https://get.geojs.io/v1/ip/geo/{ip}.json", "https://get.geojs.io/v1/ip/geo.json", "geojs.io"),
+)
+
+
+def _is_private_ip(ip: str) -> bool:
+    """True for LAN/loopback/link-local addresses (or anything unparseable)."""
+    try:
+        return ipaddress.ip_address(ip).is_private
+    except ValueError:
+        return True
+
+
+def _fetch_json(url: str, timeout: float = 4.0) -> dict:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "QuickShare (+github.com/akashkushwaha921/quickshare)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _parse_ip_geo(d: dict) -> dict | None:
+    """Normalise a provider response; None if it doesn't carry coordinates."""
+    try:
+        lat, lng = float(d["latitude"]), float(d["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    try:
+        acc = float(d.get("accuracy_radius") or d.get("accuracy") or 25)
+    except (TypeError, ValueError):
+        acc = 25.0
+    return {
+        "lat": lat,
+        "lng": lng,
+        "accuracy_km": min(max(acc, 1.0), 2000.0),
+        "city": d.get("city") or None,
+        "country": d.get("country_name") or d.get("country") or None,
+    }
+
+
+def _ip_geolocate(ip: str | None) -> dict | None:
+    """City-level location for an IP (or for this server's own public IP when
+    ip is None) via public no-key geolocation APIs. Cached 30 minutes.
+
+    Used by /api/whereami as the fallback when the browser's geolocation is
+    unavailable. Private/LAN client IPs can't be geolocated — but a client on
+    the same Wi-Fi as the server sits behind the same router, so this server's
+    own public IP is the right approximation.
+    """
+    key = ip or "self"
+    now = time.monotonic()
+    hit = _IP_GEO_CACHE.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    for ip_url, self_url, _name in _IP_GEO_PROVIDERS:
+        url = ip_url.format(ip=ip) if ip else self_url
+        try:
+            data = _parse_ip_geo(_fetch_json(url))
+        except (OSError, ValueError):  # provider down/blocked/changed shape
+            data = None
+        if data:
+            _IP_GEO_CACHE[key] = (now + _IP_GEO_TTL, data)
+            return data
+    return None
 
 
 def _share_dict(row: sqlite3.Row) -> dict:
@@ -478,6 +566,29 @@ def api_nearby():
         out.append(item)
     out.sort(key=lambda item: item["distance_km"])
     return jsonify(out)
+
+
+@app.get("/api/whereami")
+def api_whereami():
+    """Approximate (IP-based) location of the client, as a fallback for when
+    the browser's geolocation is unavailable — insecure http:// origins
+    (a plain LAN IP is exactly that), denied permission, or no GPS fix.
+
+    Browsers only expose navigator.geolocation on secure origins, so phones
+    opening http://192.168.1.5:5000 get no GPS at all; this endpoint gives
+    them a city-level position instead. LAN clients are geolocated via this
+    server's own public IP (same router, same city).
+    """
+    if not GEO_ENABLED:
+        return jsonify(error="IP geolocation is disabled (QUICKSHARE_GEOLOOKUP=off)"), 503
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    ip = forwarded or request.remote_addr
+    if _is_private_ip(ip):
+        ip = None
+    data = _ip_geolocate(ip)
+    if not data:
+        return jsonify(error="could not determine an approximate location from the IP"), 503
+    return jsonify(source="ip", **data)
 
 
 @app.post("/api/groups")

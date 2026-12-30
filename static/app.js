@@ -131,29 +131,93 @@ if (copyBtn) {
   });
 }
 
-/* ---------- geolocation ---------- */
+/* ---------- geolocation: permission-aware, automatic, with IP fallback ----------
+ * Browsers only allow navigator.geolocation on secure origins (HTTPS or
+ * localhost). QuickShare is often browsed over http://<LAN-IP>:5000 from a
+ * phone — GPS is blocked there, so we fall back to /api/whereami, a
+ * server-side IP-based approximation. When location permission is already
+ * granted, coordinates are fetched automatically on page load. */
+function fillCoords(latEl, lngEl, statusEl, lat, lng, note) {
+  latEl.value = lat.toFixed(6);
+  lngEl.value = lng.toFixed(6);
+  statusEl.textContent =
+    `Got coordinates: ${lat.toFixed(5)}, ${lng.toFixed(5)}` + (note ? ` · ${note}` : "");
+}
+
+async function ipFallback(latEl, lngEl, statusEl) {
+  try {
+    const res = await fetch("/api/whereami");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "failed");
+    fillCoords(latEl, lngEl, statusEl, data.lat, data.lng,
+      "approximate — IP-based (±" + Math.round(data.accuracy_km) + " km" +
+      (data.city ? ` · near ${data.city}` : "") +
+      ") · precise GPS needs HTTPS or localhost");
+    return true;
+  } catch (_) {
+    statusEl.textContent =
+      "Location unavailable: precise GPS needs HTTPS (or localhost), and the " +
+      "IP-based approximation failed too — enter the coordinates manually.";
+    return false;
+  }
+}
+
+function geoErrorMessage(err) {
+  switch (err && err.code) {
+    case 1: return "Location permission denied — allow it in this browser's site settings and retry.";
+    case 2: return "Position unavailable — the device could not get a GPS/network fix.";
+    case 3: return "Location request timed out — retry, or use the IP approximation.";
+    default: return "Could not get location: " + ((err && err.message) || "unknown error");
+  }
+}
+
+function acquireLocation(latSel, lngSel, statusSel, after) {
+  const latEl = $(latSel), lngEl = $(lngSel), statusEl = $(statusSel);
+  if (!latEl || !lngEl || !statusEl) return;
+  if (window.isSecureContext === false || !navigator.geolocation) {
+    // GPS is blocked on http:// LAN pages — go straight to the IP approximation
+    statusEl.textContent = "Precise GPS is blocked on http:// pages — getting an approximate location from your IP…";
+    ipFallback(latEl, lngEl, statusEl).then((ok) => { if (ok && after) after(); });
+    return;
+  }
+  statusEl.textContent = "Locating…";
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      fillCoords(latEl, lngEl, statusEl, pos.coords.latitude, pos.coords.longitude,
+        pos.coords.accuracy ? `±${Math.round(pos.coords.accuracy)} m` : "");
+      if (after) after();
+    },
+    (err) => {
+      const msg = geoErrorMessage(err);
+      statusEl.textContent = msg + " Falling back to an IP-based approximation…";
+      ipFallback(latEl, lngEl, statusEl).then((ok) => { if (ok && after) after(); });
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+  );
+}
+
+function autoLocation(latSel, lngSel, statusSel, after) {
+  if (window.isSecureContext === false || !navigator.geolocation) {
+    // insecure origin — approximate automatically, but never clobber typed values
+    const latEl = $(latSel);
+    if (latEl && !latEl.value) acquireLocation(latSel, lngSel, statusSel, after);
+    return;
+  }
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions
+      .query({ name: "geolocation" })
+      .then((st) => {
+        if (st.state === "granted") acquireLocation(latSel, lngSel, statusSel, after);
+      })
+      .catch(() => { /* Permissions API unavailable — the button still works */ });
+  }
+}
+
+/* ---------- geolocation (home page) ---------- */
 const geoBtn = $("#geo-btn");
 if (geoBtn) {
-  geoBtn.addEventListener("click", () => {
-    const status = $("#geo-status");
-    if (!navigator.geolocation) {
-      status.textContent = "Geolocation is not supported in this browser.";
-      return;
-    }
-    status.textContent = "Locating…";
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        $("#lat").value = pos.coords.latitude.toFixed(6);
-        $("#lng").value = pos.coords.longitude.toFixed(6);
-        status.textContent =
-          `Got coordinates: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`;
-      },
-      (err) => {
-        status.textContent = "Could not get location: " + err.message;
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
-  });
+  geoBtn.addEventListener("click", () => acquireLocation("#lat", "#lng", "#geo-status"));
+  autoLocation("#lat", "#lng", "#geo-status");
 }
 
 /* ---------- groups ---------- */
@@ -258,26 +322,11 @@ if (copyTextBtn) {
 const nbFind = $("#nb-find");
 if (nbFind) {
   const nbGeo = $("#nb-geo");
-  nbGeo.addEventListener("click", () => {
-    const status = $("#nb-geo-status");
-    if (!navigator.geolocation) {
-      status.textContent = "Geolocation is not supported in this browser.";
-      return;
-    }
-    status.textContent = "Locating…";
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        $("#nb-lat").value = pos.coords.latitude.toFixed(6);
-        $("#nb-lng").value = pos.coords.longitude.toFixed(6);
-        status.textContent =
-          `Got coordinates: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`;
-      },
-      (err) => {
-        status.textContent = "Could not get location: " + err.message;
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
-  });
+  nbGeo.addEventListener("click", () =>
+    acquireLocation("#nb-lat", "#nb-lng", "#nb-geo-status", () => nbFind.click())
+  );
+  // once coordinates are in (automatically or via the button), run the search
+  autoLocation("#nb-lat", "#nb-lng", "#nb-geo-status", () => nbFind.click());
 
   nbFind.addEventListener("click", async () => {
     const lat = parseFloat($("#nb-lat").value);

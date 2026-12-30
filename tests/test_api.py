@@ -383,3 +383,75 @@ def test_health_lists_reachable_urls(client):
     urls = client.get("/health").get_json()["urls"]
     assert f"http://127.0.0.1:{app_module.PORT}" in urls
     assert all(u.startswith("http://") for u in urls)
+
+
+# ---------------------------------------------------------------- automatic location
+def test_whereami_returns_ip_location(client, monkeypatch):
+    monkeypatch.setattr(app_module, "_ip_geolocate", lambda ip: {
+        "lat": 12.97, "lng": 77.59, "accuracy_km": 25,
+        "city": "Bengaluru", "country": "India",
+    })
+    r = client.get("/api/whereami")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["source"] == "ip"
+    assert body["lat"] == 12.97 and body["lng"] == 77.59
+    assert body["city"] == "Bengaluru"
+    assert 0 < body["accuracy_km"] <= 2000
+
+
+def test_whereami_lan_client_geolocates_server_ip(client, monkeypatch):
+    """A LAN client sits behind the same router as the server — its public
+    location IS the server's, so private IPs fall back to the 'self' lookup."""
+    seen = {}
+
+    def fake(ip):
+        seen["ip"] = ip
+        return {"lat": 1.0, "lng": 2.0, "accuracy_km": 25, "city": None, "country": None}
+
+    monkeypatch.setattr(app_module, "_ip_geolocate", fake)
+    r = client.get("/api/whereami", headers={"X-Forwarded-For": "192.168.1.7"})
+    assert r.status_code == 200
+    assert seen["ip"] is None
+
+
+def test_whereami_public_client_ip_used(client, monkeypatch):
+    seen = {}
+
+    def fake(ip):
+        seen["ip"] = ip
+        return {"lat": 1.0, "lng": 2.0, "accuracy_km": 25, "city": None, "country": None}
+
+    monkeypatch.setattr(app_module, "_ip_geolocate", fake)
+    assert client.get("/api/whereami", headers={"X-Forwarded-For": "8.8.8.8, 10.0.0.1"}).status_code == 200
+    assert seen["ip"] == "8.8.8.8"
+
+
+def test_whereami_provider_failure(client, monkeypatch):
+    monkeypatch.setattr(app_module, "_ip_geolocate", lambda ip: None)
+    r = client.get("/api/whereami")
+    assert r.status_code == 503
+    assert "error" in r.get_json()
+
+
+def test_whereami_disabled(client, monkeypatch):
+    monkeypatch.setattr(app_module, "GEO_ENABLED", False)
+    assert client.get("/api/whereami").status_code == 503
+
+
+def test_private_ip_detection():
+    assert app_module._is_private_ip("192.168.1.5") is True
+    assert app_module._is_private_ip("10.0.0.1") is True
+    assert app_module._is_private_ip("127.0.0.1") is True
+    assert app_module._is_private_ip("::1") is True
+    assert app_module._is_private_ip("8.8.8.8") is False
+    assert app_module._is_private_ip("not-an-ip") is True
+
+
+def test_parse_ip_geo_shapes():
+    good = {"latitude": "12.97", "longitude": 77.59, "city": "Bengaluru"}
+    d = app_module._parse_ip_geo(good)
+    assert d["lat"] == 12.97 and d["lng"] == 77.59 and d["city"] == "Bengaluru"
+    assert 1 <= d["accuracy_km"] <= 2000  # missing accuracy -> sane default
+    assert app_module._parse_ip_geo({"latitude": "?"}) is None
+    assert app_module._parse_ip_geo({}) is None

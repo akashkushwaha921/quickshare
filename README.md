@@ -9,7 +9,7 @@ and a full JSON API.
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![Flask](https://img.shields.io/badge/flask-3.x-green)
-![Tests](https://img.shields.io/badge/tests-34%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-41%20passed-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 
 ---
@@ -37,7 +37,8 @@ and a full JSON API.
 | **Location + file** | multipart `kind=location` + `file` | A location share can carry a **file attachment** (photo of the meeting point, venue map, doc) — the share page shows the map **and** a download box, and Nearby entries get a 📎 |
 | **Public / private locations** | `visibility` field | Every location share is `public` (listed on the Nearby page) or `private` (link-only, never listed). Private is the default |
 | **People nearby** | `/nearby`, `/api/nearby` | All *public* location shares within 1–50 km of you, sorted by haversine distance — with an optional display name (`person`) |
-| **Browser geolocation** | `static/app.js` | One-tap “Use my current location” fills lat/lng via `navigator.geolocation` |
+| **Automatic location** | `static/app.js` + `/api/whereami` | Coordinates fill **automatically** when location permission is already granted; on the Nearby page the search then runs by itself. Where the browser blocks GPS — plain `http://` LAN origins, denied permission, no fix — an **IP-based approximation** (`/api/whereami`) is used instead |
+| **Browser geolocation** | `static/app.js` | One-tap “Use my current location” fills lat/lng via `navigator.geolocation` (±metres accuracy, permission-aware error messages) |
 | **Network-friendly URLs** | `_request_base_url()` in `app.py` | Links & QR codes are built from the host you browsed with (localhost, LAN IP, domain — `X-Forwarded-*` honoured) instead of a hardcoded `localhost`, so a QR scanned from another device on the same Wi-Fi opens correctly; the server listens on all interfaces and prints its LAN URLs at startup |
 | **QR codes** | `GET /qr/<code>.png` | Generated on the fly with `qrcode` — works for both shares **and** groups |
 | **Groups** | `/api/groups`, `/g/<code>` | Create a group → get a code → attach any share via `group_code` → group page lists everything |
@@ -69,6 +70,29 @@ laptop, create a share — the QR now encodes `http://192.168.1.5:5000/s/<code>`
 it from any device on the same network opens the share there. `GET /health` returns the
 same list of reachable URLs as JSON. Behind a reverse proxy or tunnel? `X-Forwarded-Proto`
 / `X-Forwarded-Host` are honoured, or pin a fixed URL with `QUICKSHARE_BASE_URL`.
+
+## 📍 Location, permissions & the automatic fallback
+
+Getting your location in a browser has rules, so QuickShare handles the whole ladder:
+
+1. **Already granted?** Coordinates fill in **automatically** when the page loads — no click
+   needed (via the Permissions API). On the Nearby page the search then runs by itself.
+2. **Secure origin (HTTPS or localhost)?** The button gives precise GPS with clear error
+   messages for denied / unavailable / timed-out requests.
+3. **Plain `http://` LAN origin — the common phone-on-Wi-Fi case?** Browsers block GPS
+   entirely there (this is why “Use my current location” seemingly does nothing on
+   `http://192.168.1.5:5000`). QuickShare then falls back **automatically** to
+   `GET /api/whereami`: the server resolves a city-level **IP-based location** (± tens of km)
+   and clearly labels it as approximate. A LAN client shares the server's public IP — same
+   router, same city — so the fallback is right for exactly this deployment.
+
+Serve QuickShare over HTTPS (or browse via `localhost`) for metre-level GPS. The IP fallback
+queries public no-key geolocation APIs (ipapi.co, geojs.io), caches results for 30 minutes,
+never logs or stores your IP, and can be turned off entirely:
+
+```bash
+QUICKSHARE_GEOLOOKUP=off python app.py    # disables /api/whereami
+```
 
 ## 🖥️ API reference
 
@@ -137,6 +161,7 @@ curl -s http://localhost:5000/api/shares?group=<code>  # shares filtered by grou
 | `GET` | `/api/shares/<code>` | one share (JSON) |
 | `DELETE` | `/api/shares/<code>` | delete share + its file |
 | `GET` | `/api/nearby?lat&lng&radius_km` | public location shares near a point, sorted by distance |
+| `GET` | `/api/whereami` | your approximate (IP-based) location — the automatic GPS fallback |
 | `GET` | `/nearby` | People-nearby search page (HTML) |
 | `GET` | `/s/<code>` | share page (HTML) |
 | `GET` | `/s/<code>/download` | file download (file shares **and** location attachments) |
@@ -152,6 +177,7 @@ curl -s http://localhost:5000/api/shares?group=<code>  # shares filtered by grou
 | `QUICKSHARE_UPLOADS` | `./uploads` | Uploaded file storage |
 | `QUICKSHARE_BASE_URL` | *unset* | Pin a fixed public base URL for links & QR codes (e.g. `https://qs.example.com`). Unset = derive it from each request's host, so QR codes work across your LAN |
 | `QUICKSHARE_HOST` | `0.0.0.0` | Network interface to bind (`127.0.0.1` = local-only) |
+| `QUICKSHARE_GEOLOOKUP` | `on` | IP-geolocation fallback (`/api/whereami`) — set `off` to disable |
 | `PORT` | `5000` | HTTP port |
 
 ## 🗂️ Project structure
@@ -186,12 +212,13 @@ pytest -q
 ```
 
 ```
-..................................                                      [100%]
-34 passed in 0.84s
+.........................................                                [100%]
+41 passed in 0.85s
 ```
 
 Covers: text round-trips, location validation, QR output, group flows, file upload/download,
-location shares with file attachments (page, download, nearby listing), expired-link cleanup,
+location shares with file attachments (page, download, nearby listing), the `/api/whereami`
+IP fallback (public vs LAN client IPs, provider failure, disabled flag), expired-link cleanup,
 deletion, the recent-shares listing, nearby public/private filtering and
 radius limits, rejection of the removed “never”/unknown expiry values, and request-host-derived
 URLs (LAN host, fixed `QUICKSHARE_BASE_URL`, forwarded headers).
